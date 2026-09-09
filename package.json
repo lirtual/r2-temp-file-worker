@@ -1,5 +1,5 @@
 {
-  "name": "r2-temp-image",
+  "name": "r2-temp-file",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,11 +1,12 @@
 interface Env {
-  IMAGES: R2Bucket;
+  FILES: R2Bucket;
   AUTH_TOKEN?: string;
   PUBLIC_URL: string;
 }
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 const MAX_LIST_PER_CRON = 1000;
+const MAX_FILENAME_HEADER_LENGTH = 1024;
 
 const EXPIRATIONS: Record<string, number> = {
   "1h": 60 * 60 * 1000,
@@ -15,12 +16,38 @@ const EXPIRATIONS: Record<string, number> = {
   "30d": 30 * 24 * 60 * 60 * 1000,
 };
 
+// This map only improves generated filenames. It is not an upload allowlist.
 const MIME_TO_EXT: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/png": "png",
   "image/gif": "gif",
   "image/webp": "webp",
   "image/avif": "avif",
+  "image/svg+xml": "svg",
+  "application/pdf": "pdf",
+  "application/json": "json",
+  "application/xml": "xml",
+  "application/zip": "zip",
+  "application/gzip": "gz",
+  "application/x-gzip": "gz",
+  "application/x-7z-compressed": "7z",
+  "application/vnd.rar": "rar",
+  "application/x-rar-compressed": "rar",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/javascript": "js",
+  "text/javascript": "js",
+  "text/plain": "txt",
+  "text/html": "html",
+  "text/css": "css",
+  "text/csv": "csv",
+  "audio/mpeg": "mp3",
+  "audio/wav": "wav",
+  "video/mp4": "mp4",
 };
 
 function json(data: unknown, status = 200): Response {
@@ -44,13 +71,58 @@ function randomId(): string {
   return crypto.randomUUID().replaceAll("-", "");
 }
 
-function normalizeBaseUrl(url: string): string {
-  return url.replace(/\/+$/, "");
+function publicBaseUrl(value: string): string | null {
+  if (!value || /change-me/i.test(value)) return null;
+
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+      return null;
+    }
+    if (url.search || url.hash) return null;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function mediaType(contentType: string): string {
+  return contentType.split(";", 1)[0].trim().toLowerCase();
+}
+
+function extensionFromFilenameHeader(value: string): string | null {
+  if (value.length > MAX_FILENAME_HEADER_LENGTH) {
+    throw new Error("X-Filename is too long");
+  }
+
+  let filename: string;
+  try {
+    filename = decodeURIComponent(value);
+  } catch {
+    throw new Error("X-Filename must be URL encoded correctly");
+  }
+
+  const match = filename.match(/\.([a-z0-9]{1,16})$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function fileExtension(request: Request, contentType: string): string | null {
+  const filename = request.headers.get("x-filename");
+  if (filename !== null) return extensionFromFilenameHeader(filename);
+  return MIME_TO_EXT[mediaType(contentType)] ?? null;
 }
 
 async function upload(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env)) {
     return json({ error: "Unauthorized" }, 401);
+  }
+
+  const baseUrl = publicBaseUrl(env.PUBLIC_URL);
+  if (!baseUrl) {
+    return json({
+      error: "Server configuration error",
+      detail: "PUBLIC_URL must be set to the public R2 URL or custom domain",
+    }, 500);
   }
 
   const contentLength = request.headers.get("content-length");
@@ -62,15 +134,6 @@ async function upload(request: Request, env: Env): Promise<Response> {
     if (size > MAX_FILE_SIZE) {
       return json({ error: "File too large. Maximum size is 100 MB." }, 413);
     }
-  }
-
-  const mime = (request.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
-  const ext = MIME_TO_EXT[mime];
-  if (!ext) {
-    return json({
-      error: "Unsupported image type",
-      supported: Object.keys(MIME_TO_EXT),
-    }, 415);
   }
 
   const expireKey = request.headers.get("x-expire") ?? new URL(request.url).searchParams.get("expire") ?? "24h";
@@ -87,77 +150,82 @@ async function upload(request: Request, env: Env): Promise<Response> {
     return json({ error: "Request body is empty" }, 400);
   }
 
-  // We intentionally stream directly into R2 instead of buffering the whole file.
-  const length = contentLength ? Number(contentLength) : undefined;
-  if (length !== undefined && length > MAX_FILE_SIZE) {
-    return json({ error: "File too large. Maximum size is 100 MB." }, 413);
+  const contentType = request.headers.get("content-type")?.trim() || "application/octet-stream";
+  let extension: string | null;
+  try {
+    extension = fileExtension(request, contentType);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : "Invalid X-Filename" }, 400);
   }
 
   const now = Date.now();
-  const expiresAtMs = now + ttl;
-  const expiresAt = new Date(expiresAtMs);
-  const key = `images/${Math.floor(expiresAtMs / 1000)}-${randomId()}.${ext}`;
+  const expiresAt = new Date(now + ttl);
+  const id = randomId();
+  const storedFilename = extension ? `${id}.${extension}` : id;
+  const key = `files/${storedFilename}`;
 
-  await env.IMAGES.put(key, body, {
+  // Stream directly into R2 instead of buffering the whole file.
+  await env.FILES.put(key, body, {
     httpMetadata: {
-      contentType: mime,
+      contentType,
       cacheControl: `public, max-age=${Math.min(Math.floor(ttl / 1000), 3600)}`,
-      contentDisposition: "inline",
+      contentDisposition: "attachment",
     },
     customMetadata: {
       expiresAt: expiresAt.toISOString(),
       uploadedAt: new Date(now).toISOString(),
-      contentType: mime,
+      contentType,
     },
   });
 
-  const url = `${normalizeBaseUrl(env.PUBLIC_URL)}/${key}`;
+  const url = `${baseUrl}/${key}`;
 
   return json({
     success: true,
     key,
+    storedFilename,
     url,
-    markdown: `![](${url})`,
+    contentType,
     expiresAt: expiresAt.toISOString(),
     expire: expireKey,
   }, 201);
 }
 
-async function cleanup(env: Env): Promise<void> {
-  const now = Date.now();
+async function cleanupFiles(env: Env, now: number): Promise<number> {
   let cursor: string | undefined;
   let deleted = 0;
 
   do {
-    const page = await env.IMAGES.list({
-      prefix: "images/",
+    const page = await env.FILES.list({
+      prefix: "files/",
       limit: MAX_LIST_PER_CRON,
       cursor,
+      include: ["customMetadata"],
     });
-
-    const expiredKeys: string[] = [];
-    const nowSeconds = Math.floor(now / 1000);
-
-    for (const object of page.objects) {
-      const filename = object.key.slice(object.key.lastIndexOf('/') + 1);
-      const dash = filename.indexOf('-');
-      if (dash <= 0) continue;
-
-      const expiresAtSeconds = Number(filename.slice(0, dash));
-      if (Number.isFinite(expiresAtSeconds) && expiresAtSeconds <= nowSeconds) {
-        expiredKeys.push(object.key);
-      }
-    }
+    const expiredKeys = page.objects
+      .filter((object) => {
+        const expiresAt = Date.parse(object.customMetadata?.expiresAt ?? "");
+        return Number.isFinite(expiresAt) && expiresAt <= now;
+      })
+      .map((object) => object.key);
 
     if (expiredKeys.length > 0) {
-      await env.IMAGES.delete(expiredKeys);
+      await env.FILES.delete(expiredKeys);
       deleted += expiredKeys.length;
     }
 
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
 
-  console.log(`cleanup complete: deleted=${deleted}`);
+  return deleted;
+}
+
+async function cleanup(env: Env): Promise<void> {
+  const filesDeleted = await cleanupFiles(env, Date.now());
+  console.log(JSON.stringify({
+    message: "cleanup complete",
+    filesDeleted,
+  }));
 }
 
 export default {
@@ -174,7 +242,7 @@ export default {
     }, 404);
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(cleanup(env));
   },
 } satisfies ExportedHandler<Env>;

@@ -1,13 +1,13 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "r2-temp-image",
+  "name": "r2-temp-file",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-09",
   "workers_dev": true,
   "r2_buckets": [
     {
-      "binding": "IMAGES",
-      "bucket_name": "r2-temp-images"
+      "binding": "FILES",
+      "bucket_name": "r2-temp-files"
     }
   ],
   "vars": {
