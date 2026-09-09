@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "r2-temp-image",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-09",
+  "workers_dev": true,
+  "r2_buckets": [
+    {
+      "binding": "IMAGES",
+      "bucket_name": "r2-temp-images"
+    }
+  ],
+  "vars": {
+    "PUBLIC_URL": "https://pub-CHANGE-ME.r2.dev"
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  }
+}
